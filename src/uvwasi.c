@@ -232,9 +232,39 @@ static uvwasi_errno_t uvwasi__setup_ciovs(const uvwasi_t* uvwasi,
 }
 
 
+/* mimik MIMOE-2704, MIMOE-2715: close the host descriptors uvwasi_init opened
+ * for preopens (MCM.WASI_MAPDIR directories). uvwasi_destroy frees the fd
+ * table without closing them, so when uvwasi_init failed after opening one or
+ * more preopens those descriptors leaked, and the caller cannot close them
+ * because uvwasi->fds is NULL once uvwasi_init returns. Only preopen entries
+ * are closed, never stdio. */
+static void uvwasi__close_preopen_fds(uvwasi_t* uvwasi) {
+  struct uvwasi_fd_table_t* table;
+  struct uvwasi_fd_wrap_t* entry;
+  uv_fs_t req;
+  uint32_t i;
+
+  table = uvwasi->fds;
+  if (table == NULL || table->fds == NULL)
+    return;
+
+  for (i = 0; i < table->size; i++) {
+    entry = table->fds[i];
+    if (entry == NULL || entry->preopen == 0 || entry->fd < 0)
+      continue;
+
+    uv_fs_close(NULL, &req, entry->fd, NULL);
+    uv_fs_req_cleanup(&req);
+    entry->fd = -1;
+  }
+}
+
+
 uvwasi_errno_t uvwasi_init(uvwasi_t* uvwasi, const uvwasi_options_t* options) {
   uv_fs_t realpath_req;
   uv_fs_t open_req;
+  uv_fs_t close_req;
+  uv_file preopen_fd;
   uvwasi_errno_t err;
   uvwasi_size_t args_size;
   uvwasi_size_t size;
@@ -351,21 +381,28 @@ uvwasi_errno_t uvwasi_init(uvwasi_t* uvwasi, const uvwasi_options_t* options) {
       goto exit;
     }
 
+    preopen_fd = (uv_file) open_req.result;
     err = uvwasi_fd_table_insert_preopen(uvwasi,
                                          uvwasi->fds,
-                                         open_req.result,
+                                         preopen_fd,
                                          options->preopens[i].mapped_path,
                                          realpath_req.ptr);
     uv_fs_req_cleanup(&realpath_req);
     uv_fs_req_cleanup(&open_req);
 
-    if (err != UVWASI_ESUCCESS)
+    if (err != UVWASI_ESUCCESS) {
+      /* mimik MIMOE-2704, MIMOE-2715: the descriptor is not in the table,
+       * so close it here. */
+      uv_fs_close(NULL, &close_req, preopen_fd, NULL);
+      uv_fs_req_cleanup(&close_req);
       goto exit;
+    }
   }
 
   return UVWASI_ESUCCESS;
 
 exit:
+  uvwasi__close_preopen_fds(uvwasi);
   uvwasi_destroy(uvwasi);
   return err;
 }
